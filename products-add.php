@@ -1,6 +1,6 @@
 <?php
 require_once 'config.php';
-require_once 'includes/header.php';
+require_once 'header.php';
 
 // Check permissions - Staff CAN add products
 if (!canAdd()) {
@@ -16,13 +16,13 @@ if ($_POST && isset($_POST['add_product'])) {
     $category_id = !empty($_POST['category_id']) ? $_POST['category_id'] : null;
     $supplier_id = !empty($_POST['supplier_id']) ? $_POST['supplier_id'] : null;
     $specifications = json_decode($_POST['specifications'], true);
-    
+
     $errors = array();
-    
+
     if (empty($product_code)) $errors[] = 'Product code is required';
     if (empty($product_name)) $errors[] = 'Product name is required';
     if (empty($specifications) || count($specifications) == 0) $errors[] = 'At least one specification is required';
-    
+
     // Validate specifications
     if (!empty($specifications)) {
         foreach ($specifications as $index => $spec) {
@@ -30,12 +30,12 @@ if ($_POST && isset($_POST['add_product'])) {
             if (empty($spec['name'])) $errors[] = "Specification $spec_num name is required";
             if (!is_numeric($spec['cost_price']) || $spec['cost_price'] <= 0) $errors[] = "Specification $spec_num cost price must be greater than 0";
             if (!is_numeric($spec['selling_price']) || $spec['selling_price'] <= 0) $errors[] = "Specification $spec_num selling price must be greater than 0";
-            if (!is_numeric($spec['current_stock']) || $spec['current_stock'] < 0) $errors[] = "Specification $spec_num current stock cannot be negative";
             if (!is_numeric($spec['min_stock_level']) || $spec['min_stock_level'] < 0) $errors[] = "Specification $spec_num minimum stock level cannot be negative";
             if (empty($spec['unit'])) $errors[] = "Specification $spec_num unit is required";
+            if (!is_numeric($spec['initial_quantity']) || $spec['initial_quantity'] < 0) $errors[] = "Specification $spec_num initial quantity cannot be negative";
         }
     }
-    
+
     // Check if product code already exists
     if (empty($errors)) {
         $db = new Database();
@@ -45,14 +45,15 @@ if ($_POST && isset($_POST['add_product'])) {
             $errors[] = 'Product code already exists';
         }
     }
-    
+
     if (empty($errors)) {
+        $db = new Database();
         try {
-            $db = new Database();
-            
+            $db->beginTransaction();
+
             // Insert main product
             $db->query('
-                INSERT INTO products (product_code, product_name, description, category_id, supplier_id, unit) 
+                INSERT INTO products (product_code, product_name, description, category_id, supplier_id, unit)
                 VALUES (:product_code, :product_name, :description, :category_id, :supplier_id, :unit)
             ');
             $db->bind(':product_code', $product_code);
@@ -61,57 +62,69 @@ if ($_POST && isset($_POST['add_product'])) {
             $db->bind(':category_id', $category_id);
             $db->bind(':supplier_id', $supplier_id);
             $db->bind(':unit', $specifications[0]['unit']); // Use first spec's unit as default
-            
-            if ($db->execute()) {
-                $product_id = $db->lastInsertId();
-                
-                // Insert specifications
-                foreach ($specifications as $spec) {
+            $db->execute();
+            $product_id = $db->lastInsertId();
+
+            // Insert specifications and batches
+            foreach ($specifications as $spec) {
+                $db->query('
+                    INSERT INTO product_specifications (product_id, specification_name, cost_price, selling_price, current_stock, min_stock_level, unit)
+                    VALUES (:product_id, :specification_name, :cost_price, :selling_price, :current_stock, :min_stock_level, :unit)
+                ');
+                $db->bind(':product_id', $product_id);
+                $db->bind(':specification_name', $spec['name']);
+                $db->bind(':cost_price', $spec['cost_price']);
+                $db->bind(':selling_price', $spec['selling_price']);
+                $db->bind(':current_stock', $spec['initial_quantity']); // Set current_stock to initial quantity
+                $db->bind(':min_stock_level', $spec['min_stock_level']);
+                $db->bind(':unit', $spec['unit']);
+                $db->execute();
+                $spec_id = $db->lastInsertId();
+
+                // Record initial stock batch if any
+                if ($spec['initial_quantity'] > 0) {
                     $db->query('
-                        INSERT INTO product_specifications (product_id, specification_name, cost_price, selling_price, current_stock, min_stock_level, unit) 
-                        VALUES (:product_id, :specification_name, :cost_price, :selling_price, :current_stock, :min_stock_level, :unit)
+                        INSERT INTO product_batches (product_id, spec_id, quantity, purchase_price, purchase_date, expiration_date)
+                        VALUES (:product_id, :spec_id, :quantity, :purchase_price, :purchase_date, :expiration_date)
                     ');
                     $db->bind(':product_id', $product_id);
-                    $db->bind(':specification_name', $spec['name']);
-                    $db->bind(':cost_price', $spec['cost_price']);
-                    $db->bind(':selling_price', $spec['selling_price']);
-                    $db->bind(':current_stock', $spec['current_stock']);
-                    $db->bind(':min_stock_level', $spec['min_stock_level']);
-                    $db->bind(':unit', $spec['unit']);
+                    $db->bind(':spec_id', $spec_id);
+                    $db->bind(':quantity', $spec['initial_quantity']);
+                    $db->bind(':purchase_price', $spec['cost_price']);
+                    $db->bind(':purchase_date', $spec['purchase_date']);
+                    $db->bind(':expiration_date', !empty($spec['expiration_date']) ? $spec['expiration_date'] : null);
                     $db->execute();
-                    
-                    $spec_id = $db->lastInsertId();
-                    
-                    // Record initial stock if any
-                    if ($spec['current_stock'] > 0) {
-                        $db->query('
-                            INSERT INTO stock_movements (product_id, spec_id, movement_type, quantity, reason, user_id) 
-                            VALUES (:product_id, :spec_id, "in", :quantity, "Initial Stock", :user_id)
-                        ');
-                        $db->bind(':product_id', $product_id);
-                        $db->bind(':spec_id', $spec_id);
-                        $db->bind(':quantity', $spec['current_stock']);
-                        $db->bind(':user_id', $_SESSION['user_id']);
-                        $db->execute();
-                    }
+
+                    // Also log to stock_movements for history
+                    $db->query('
+                        INSERT INTO stock_movements (product_id, spec_id, movement_type, quantity, reason, user_id)
+                        VALUES (:product_id, :spec_id, "in", :quantity, "Initial Stock", :user_id)
+                    ');
+                    $db->bind(':product_id', $product_id);
+                    $db->bind(':spec_id', $spec_id);
+                    $db->bind(':quantity', $spec['initial_quantity']);
+                    $db->bind(':user_id', $_SESSION['user_id']);
+                    $db->execute();
                 }
-                
-                // Log the product addition
-                logActivity('create', "Added new product with specifications: $product_name (Code: $product_code)", 'products', $product_id, 
-                    null, 
-                    array(
-                        'product_code' => $product_code,
-                        'product_name' => $product_name,
-                        'specifications_count' => count($specifications)
-                    )
-                );
-                
-                $_SESSION['success'] = 'Product with specifications added successfully!';
-                redirect('products.php');
-            } else {
-                $errors[] = 'Failed to add product';
             }
+
+            $db->endTransaction();
+
+            // Log the product addition
+            logActivity('create', "Added new product with specifications: $product_name (Code: $product_code)", 'products', $product_id,
+                null,
+                array(
+                    'product_code' => $product_code,
+                    'product_name' => $product_name,
+                    'specifications_count' => count($specifications)
+                )
+            );
+
+            $_SESSION['success'] = 'Product with specifications added successfully!';
+            redirect('products.php');
+
         } catch (Exception $e) {
+            $db->cancelTransaction();
             $errors[] = 'Database error: ' . $e->getMessage();
         }
     }
@@ -154,24 +167,24 @@ $suppliers = $db->resultset();
                 <div class="col-md-6">
                     <div class="mb-3">
                         <label class="form-label">Product Code *</label>
-                        <input type="text" class="form-control" name="product_code" 
+                        <input type="text" class="form-control" name="product_code"
                                value="<?php echo isset($_POST['product_code']) ? htmlspecialchars($_POST['product_code']) : generateProductCode(); ?>" required>
                     </div>
                 </div>
                 <div class="col-md-6">
                     <div class="mb-3">
                         <label class="form-label">Product Name *</label>
-                        <input type="text" class="form-control" name="product_name" 
+                        <input type="text" class="form-control" name="product_name"
                                value="<?php echo isset($_POST['product_name']) ? htmlspecialchars($_POST['product_name']) : ''; ?>" required>
                     </div>
                 </div>
             </div>
-            
+
             <div class="mb-3">
                 <label class="form-label">Description</label>
                 <textarea class="form-control" name="description" rows="3"><?php echo isset($_POST['description']) ? htmlspecialchars($_POST['description']) : ''; ?></textarea>
             </div>
-            
+
             <div class="row">
                 <div class="col-md-6">
                     <div class="mb-3">
@@ -250,22 +263,38 @@ $suppliers = $db->resultset();
                                     </div>
                                 </div>
                             </div>
-                            <div class="col-md-2">
+                            <div class="col-md-3">
                                 <div class="mb-3">
                                     <label class="form-label">Unit *</label>
                                     <input type="text" class="form-control spec-unit" placeholder="pcs, kg, etc." value="pcs" required>
                                 </div>
                             </div>
-                            <div class="col-md-2">
-                                <div class="mb-3">
-                                    <label class="form-label">Current Stock</label>
-                                    <input type="number" class="form-control spec-current-stock" value="0" min="0">
-                                </div>
-                            </div>
-                            <div class="col-md-2">
+                            <div class="col-md-3">
                                 <div class="mb-3">
                                     <label class="form-label">Min Stock Level</label>
                                     <input type="number" class="form-control spec-min-stock" value="5" min="0">
+                                </div>
+                            </div>
+                        </div>
+                        <hr>
+                        <p class="text-muted">Initial Stock Batch Information</p>
+                        <div class="row">
+                            <div class="col-md-4">
+                                <div class="mb-3">
+                                    <label class="form-label">Initial Quantity</label>
+                                    <input type="number" class="form-control spec-initial-quantity" value="0" min="0">
+                                </div>
+                            </div>
+                            <div class="col-md-4">
+                                <div class="mb-3">
+                                    <label class="form-label">Purchase Date</label>
+                                    <input type="date" class="form-control spec-purchase-date" value="<?php echo date('Y-m-d'); ?>">
+                                </div>
+                            </div>
+                            <div class="col-md-4">
+                                <div class="mb-3">
+                                    <label class="form-label">Expiration Date</label>
+                                    <input type="date" class="form-control spec-expiration-date">
                                 </div>
                             </div>
                         </div>
@@ -274,7 +303,7 @@ $suppliers = $db->resultset();
             </div>
 
             <input type="hidden" name="specifications" id="specifications-data">
-            
+
             <div class="d-grid gap-2 d-md-flex justify-content-md-end">
                 <a href="products.php" class="btn btn-secondary me-md-2">Cancel</a>
                 <button type="submit" name="add_product" class="btn btn-primary">
@@ -290,7 +319,7 @@ let specificationCount = 1;
 
 function addSpecification() {
     specificationCount++;
-    
+
     const container = document.getElementById('specifications-container');
     const newSpec = document.createElement('div');
     newSpec.className = 'specification-item card mb-3';
@@ -329,39 +358,51 @@ function addSpecification() {
                         </div>
                     </div>
                 </div>
-                <div class="col-md-2">
+                <div class="col-md-3">
                     <div class="mb-3">
                         <label class="form-label">Unit *</label>
                         <input type="text" class="form-control spec-unit" placeholder="pcs, kg, etc." value="pcs" required>
                     </div>
                 </div>
-                <div class="col-md-2">
-                    <div class="mb-3">
-                        <label class="form-label">Current Stock</label>
-                        <input type="number" class="form-control spec-current-stock" value="0" min="0">
-                    </div>
-                </div>
-                <div class="col-md-2">
+                <div class="col-md-3">
                     <div class="mb-3">
                         <label class="form-label">Min Stock Level</label>
                         <input type="number" class="form-control spec-min-stock" value="5" min="0">
                     </div>
                 </div>
             </div>
+            <hr>
+            <p class="text-muted">Initial Stock Batch Information</p>
+            <div class="row">
+                <div class="col-md-4">
+                    <div class="mb-3">
+                        <label class="form-label">Initial Quantity</label>
+                        <input type="number" class="form-control spec-initial-quantity" value="0" min="0">
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="mb-3">
+                        <label class="form-label">Purchase Date</label>
+                        <input type="date" class="form-control spec-purchase-date" value="<?php echo date('Y-m-d'); ?>">
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="mb-3">
+                        <label class="form-label">Expiration Date</label>
+                        <input type="date" class="form-control spec-expiration-date">
+                    </div>
+                </div>
+            </div>
         </div>
     `;
-    
+
     container.appendChild(newSpec);
-    
-    // Show remove button for first spec if we have more than one
     updateRemoveButtons();
 }
 
 function removeSpecification(button) {
     const specItem = button.closest('.specification-item');
     specItem.remove();
-    
-    // Renumber specifications
     renumberSpecifications();
     updateRemoveButtons();
 }
@@ -378,7 +419,7 @@ function renumberSpecifications() {
 function updateRemoveButtons() {
     const specs = document.querySelectorAll('.specification-item');
     const removeButtons = document.querySelectorAll('.remove-spec');
-    
+
     if (specs.length > 1) {
         removeButtons.forEach(btn => btn.style.display = 'inline-block');
     } else {
@@ -390,19 +431,21 @@ function updateRemoveButtons() {
 document.getElementById('productForm').addEventListener('submit', function(e) {
     const specifications = [];
     const specItems = document.querySelectorAll('.specification-item');
-    
+
     specItems.forEach(item => {
         const spec = {
             name: item.querySelector('.spec-name').value,
             cost_price: parseFloat(item.querySelector('.spec-cost-price').value),
             selling_price: parseFloat(item.querySelector('.spec-selling-price').value),
             unit: item.querySelector('.spec-unit').value,
-            current_stock: parseInt(item.querySelector('.spec-current-stock').value),
-            min_stock_level: parseInt(item.querySelector('.spec-min-stock').value)
+            min_stock_level: parseInt(item.querySelector('.spec-min-stock').value),
+            initial_quantity: parseInt(item.querySelector('.spec-initial-quantity').value) || 0,
+            purchase_date: item.querySelector('.spec-purchase-date').value,
+            expiration_date: item.querySelector('.spec-expiration-date').value
         };
         specifications.push(spec);
     });
-    
+
     document.getElementById('specifications-data').value = JSON.stringify(specifications);
 });
 </script>
@@ -430,4 +473,4 @@ document.getElementById('productForm').addEventListener('submit', function(e) {
 }
 </style>
 
-<?php require_once 'includes/footer.php'; ?>
+<?php require_once 'footer.php'; ?>

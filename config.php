@@ -8,7 +8,7 @@ define('DB_NAME', 'u569411482_mbtorres');
 // Application configuration
 define('APP_NAME', 'MB Torres Hardware');
 define('APP_VERSION', '1.0.0');
-define('BASE_URL', 'https://mbtorreshardware.shop/');
+define('BASE_URL', 'http://localhost/');
 
 // Start session if not already started
 if (session_status() == PHP_SESSION_NONE) {
@@ -28,15 +28,25 @@ try {
 }
 
 // Include required files
-if (file_exists('classes/Database.php')) {
-    require_once 'classes/Database.php';
+if (file_exists('Database.php')) {
+    require_once 'Database.php';
 } else {
-    die('Database class file not found. Please ensure classes/Database.php exists.');
+    // This is for scripts in subdirectories
+    if (file_exists('../Database.php')) {
+        require_once '../Database.php';
+    } else {
+        die('Database class file not found.');
+    }
 }
 
-if (file_exists('includes/functions.php')) {
-    require_once 'includes/functions.php';
+if (file_exists('functions.php')) {
+    require_once 'functions.php';
 } else {
-    die('Functions file not found. Please ensure includes/functions.php exists.');
+    // This is for scripts in subdirectories
+    if (file_exists('../functions.php')) {
+        require_once '../functions.php';
+    } else {
+        die('Functions file not found.');
+    }
 }
 ?>
